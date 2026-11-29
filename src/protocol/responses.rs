@@ -5,7 +5,10 @@ use uuid::Uuid;
 
 use crate::{sse::SseEvent, types::Usage};
 
-use super::{ValidationError, chat, set_model, validate_model};
+use super::{
+    PlaceholderText, TOOL_RESULT_IMAGE_NOTE, ValidationError, chat, set_model,
+    tool_result_image_label, unsupported_document_placeholder, validate_model,
+};
 
 pub fn prepare_direct(mut body: Value, upstream_model: &str) -> Result<Value, ValidationError> {
     validate_model(&body)?;
@@ -192,16 +195,33 @@ fn chat_tool_choice_to_responses(choice: &Value) -> Option<Value> {
 
 fn translate_input_items(items: &[Value], messages: &mut Vec<Value>) {
     let mut pending_reasoning = String::new();
+    // Images from function_call_output items wait until the run of tool
+    // outputs ends, so every tool call is answered before the next user input.
+    let mut tool_images = Vec::new();
     for item in items {
-        match item
+        let kind = item
             .get("type")
             .and_then(Value::as_str)
-            .unwrap_or("message")
-        {
+            .unwrap_or("message");
+        let user_message = kind == "message"
+            && item.get("role").and_then(Value::as_str).unwrap_or("user") == "user";
+        if kind != "function_call_output" && !user_message && !tool_images.is_empty() {
+            messages.push(json!({"role":"user","content":std::mem::take(&mut tool_images)}));
+        }
+        match kind {
             "message" => {
                 let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
                 let role = if role == "developer" { "system" } else { role };
-                let content = responses_content_to_chat(item.get("content"));
+                let mut content = responses_content_to_chat(item.get("content"));
+                if user_message && !tool_images.is_empty() {
+                    let mut parts = std::mem::take(&mut tool_images);
+                    match content {
+                        Some(Value::String(text)) => parts.push(json!({"type":"text","text":text})),
+                        Some(Value::Array(existing)) => parts.extend(existing),
+                        _ => {}
+                    }
+                    content = Some(Value::Array(parts));
+                }
                 let has_content = content.is_some();
                 let mut message = json!({"role":role,"content":content.unwrap_or(Value::Null)});
                 let mut carries_reasoning = false;
@@ -273,17 +293,70 @@ fn translate_input_items(items: &[Value], messages: &mut Vec<Value>) {
                 if item.get("namespace").is_some() {
                     continue;
                 }
-                messages.push(json!({
-                    "role":"tool",
-                    "tool_call_id":item.get("call_id").cloned().unwrap_or(Value::String(String::new())),
-                    "content":responses_content_text(item.get("output")),
-                }));
+                messages.push(translate_function_call_output(item, &mut tool_images));
             }
             _ => {
                 pending_reasoning.clear();
             }
         }
     }
+    if !tool_images.is_empty() {
+        messages.push(json!({"role":"user","content":tool_images}));
+    }
+}
+
+fn translate_function_call_output(item: &Value, tool_images: &mut Vec<Value>) -> Value {
+    let call_id = item
+        .get("call_id")
+        .cloned()
+        .unwrap_or(Value::String(String::new()));
+    let output = item.get("output");
+    let mut text = match output {
+        Some(Value::Array(parts)) => {
+            let mut text = PlaceholderText::default();
+            for part in parts {
+                match part.get("type").and_then(Value::as_str) {
+                    Some("input_text" | "output_text") => {
+                        text.push_text(part.get("text").and_then(Value::as_str).unwrap_or(""));
+                    }
+                    Some("input_file") => text.push_placeholder(&file_placeholder(part)),
+                    _ => {}
+                }
+            }
+            text.into_string()
+        }
+        _ => responses_content_text(output),
+    };
+    let images = output
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|part| part.get("type").and_then(Value::as_str) == Some("input_image"))
+        .filter_map(responses_image_to_chat)
+        .collect::<Vec<_>>();
+    if !images.is_empty() {
+        tool_images.push(tool_result_image_label(&call_id));
+        tool_images.extend(images);
+        if text.is_empty() {
+            text = TOOL_RESULT_IMAGE_NOTE.into();
+        }
+    }
+    json!({"role":"tool","tool_call_id":call_id,"content":text})
+}
+
+fn file_placeholder(part: &Value) -> String {
+    let filename = part.get("filename").and_then(Value::as_str);
+    let is_pdf = filename.is_some_and(|name| name.to_ascii_lowercase().ends_with(".pdf"))
+        || part
+            .get("file_data")
+            .and_then(Value::as_str)
+            .is_some_and(|data| data.starts_with("data:application/pdf"))
+        || part
+            .get("file_url")
+            .and_then(Value::as_str)
+            .is_some_and(|url| url.to_ascii_lowercase().ends_with(".pdf"));
+    let kind = if is_pdf { "PDF document" } else { "File" };
+    unsupported_document_placeholder(kind, filename)
 }
 
 fn chat_content_text(value: Option<&Value>) -> String {
@@ -322,15 +395,20 @@ fn responses_content_to_chat(value: Option<&Value>) -> Option<Value> {
     match value {
         Some(Value::String(text)) if !text.is_empty() => Some(Value::String(text.clone())),
         Some(Value::Array(parts)) => {
-            let mut text = String::new();
+            let mut text = PlaceholderText::default();
             let mut chat_content = Vec::new();
             let mut has_image = false;
             for part in parts {
                 match part.get("type").and_then(Value::as_str) {
                     Some("input_text" | "output_text") => {
                         let part_text = part.get("text").and_then(Value::as_str).unwrap_or("");
-                        text.push_str(part_text);
+                        text.push_text(part_text);
                         chat_content.push(json!({"type":"text","text":part_text}));
+                    }
+                    Some("input_file") => {
+                        let placeholder = file_placeholder(part);
+                        text.push_placeholder(&placeholder);
+                        chat_content.push(json!({"type":"text","text":placeholder}));
                     }
                     Some("input_image") => {
                         if let Some(image) = responses_image_to_chat(part) {
@@ -346,7 +424,7 @@ fn responses_content_to_chat(value: Option<&Value>) -> Option<Value> {
             } else if text.is_empty() {
                 None
             } else {
-                Some(Value::String(text))
+                Some(Value::String(text.into_string()))
             }
         }
         Some(_) | None => None,
@@ -1029,6 +1107,79 @@ mod tests {
         assert_eq!(
             content[2],
             json!({"type":"file","file_id":"file-api-image"})
+        );
+    }
+
+    #[test]
+    fn moves_function_call_output_images_to_the_next_user_input() {
+        let body = json!({
+            "model":LOGICAL_MODEL,
+            "input":[
+                {"type":"function_call","call_id":"c1","name":"read","arguments":"{}"},
+                {"type":"function_call","call_id":"c2","name":"read","arguments":"{}"},
+                {"type":"function_call_output","call_id":"c1","output":[
+                    {"type":"input_text","text":"a.png"},
+                    {"type":"input_image","image_url":"data:image/png;base64,QQ=="}
+                ]},
+                {"type":"function_call_output","call_id":"c2","output":[
+                    {"type":"input_image","image_url":"data:image/png;base64,Qg==","detail":"high"},
+                    {"type":"input_image","image_url":"https://example.com/c.webp"}
+                ]},
+                {"type":"message","role":"user","content":[
+                    {"type":"input_text","text":"describe them"},
+                    {"type":"input_file","filename":"spec.pdf","file_data":"data:application/pdf;base64,JVBERi0xLjQ="}
+                ]},
+                {"type":"function_call","call_id":"c3","name":"read","arguments":"{}"},
+                {"type":"function_call_output","call_id":"c3","output":[
+                    {"type":"input_file","filename":"notes.pdf","file_id":"file-notes"},
+                    {"type":"input_image","image_url":"data:image/png;base64,Qw=="}
+                ]}
+            ]
+        });
+        let chat = prepare_for_chat(body, "provider-model").unwrap();
+        assert!(!chat.to_string().contains("JVBERi0"));
+        let messages = chat["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 7, "{chat}");
+        assert_eq!(messages[0]["tool_calls"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            messages[1],
+            json!({"role":"tool","tool_call_id":"c1","content":"a.png"})
+        );
+        assert_eq!(messages[2]["tool_call_id"], "c2");
+        assert!(
+            messages[2]["content"]
+                .as_str()
+                .is_some_and(|note| note.contains("next user message"))
+        );
+        assert_eq!(messages[3]["role"], "user");
+        let user = messages[3]["content"].as_array().unwrap();
+        assert_eq!(
+            &user[..5],
+            &[
+                json!({"type":"text","text":"Images from tool result c1:"}),
+                json!({"type":"image_url","image_url":{"url":"data:image/png;base64,QQ=="}}),
+                json!({"type":"text","text":"Images from tool result c2:"}),
+                json!({"type":"image_url","image_url":{"url":"data:image/png;base64,Qg==","detail":"high"}}),
+                json!({"type":"image_url","image_url":{"url":"https://example.com/c.webp"}}),
+            ]
+        );
+        assert_eq!(user.len(), 6);
+        assert!(user[5]["text"].as_str().is_some_and(|text| {
+            text.starts_with("describe them\n[PDF document \"spec.pdf\" omitted:")
+        }));
+        assert_eq!(messages[4]["tool_calls"][0]["id"], "c3");
+        assert_eq!(messages[5]["tool_call_id"], "c3");
+        assert!(
+            messages[5]["content"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("[PDF document \"notes.pdf\" omitted:"))
+        );
+        assert_eq!(
+            messages[6],
+            json!({"role":"user","content":[
+                {"type":"text","text":"Images from tool result c3:"},
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,Qw=="}}
+            ]})
         );
     }
 

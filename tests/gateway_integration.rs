@@ -1077,6 +1077,166 @@ async fn claude_tool_result_image_reaches_chat_upstream_in_stream_and_nonstream(
 }
 
 #[tokio::test]
+async fn claude_documents_reach_chat_upstream_as_placeholders_in_stream_and_nonstream() {
+    let upstream = MockProvider::start(vec![
+        MockReply::json(StatusCode::OK, chat_completion("", "noted")),
+        MockReply::sse(chat_stream("", "noted", true)),
+    ])
+    .await;
+    let config = test_config(
+        vec![test_backend_protocol(
+            "chat-only",
+            "chat-key",
+            &upstream,
+            Protocol::OpenAiChat,
+        )],
+        vec![("chat-only", vec![target("chat-only", "chat-key")])],
+    );
+    let gateway = Gateway::start_config(config, 0x0d0c_7001).await;
+    let client = reqwest::Client::new();
+    let mut request = json!({
+        "model":LOGICAL_MODEL,
+        "max_tokens":256,
+        "messages":[
+            {"role":"user","content":[
+                {"type":"document","title":"brief.pdf","source":{
+                    "type":"base64","media_type":"application/pdf","data":"JVBERi0xLjQ="
+                }},
+                {"type":"text","text":"read the deck too"}
+            ]},
+            {"role":"assistant","content":[{
+                "type":"tool_use","id":"toolu_pdf","name":"Read","input":{"file_path":"/tmp/deck.pdf"}
+            }]},
+            {"role":"user","content":[{
+                "type":"tool_result","tool_use_id":"toolu_pdf","content":[{
+                    "type":"document","source":{
+                        "type":"base64","media_type":"application/pdf","data":"JVBERi0yLjA="
+                    }
+                }]
+            }]}
+        ],
+        "tools":[{"name":"Read","input_schema":{"type":"object"}}]
+    });
+
+    for stream in [false, true] {
+        request["stream"] = Value::Bool(stream);
+        let response = client
+            .post(gateway.url("/v1/messages"))
+            .json(&request)
+            .send()
+            .await
+            .expect("document response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response
+                .text()
+                .await
+                .expect("document body")
+                .contains("noted")
+        );
+    }
+
+    let upstream_requests = upstream.request_bodies().await;
+    assert_eq!(upstream_requests.len(), 2);
+    for upstream in &upstream_requests {
+        assert!(!upstream.to_string().contains("JVBERi0"), "{upstream}");
+        let messages = upstream["messages"].as_array().expect("upstream messages");
+        assert_eq!(messages.len(), 3, "{upstream}");
+        let user = messages[0]["content"].as_str().expect("user text");
+        assert!(
+            user.starts_with("[PDF document \"brief.pdf\" omitted:"),
+            "{user}"
+        );
+        assert!(user.ends_with("read the deck too"), "{user}");
+        assert_eq!(messages[2]["role"], "tool");
+        assert_eq!(messages[2]["tool_call_id"], "toolu_pdf");
+        let tool = messages[2]["content"].as_str().expect("tool text");
+        assert!(tool.starts_with("[PDF document omitted:"), "{tool}");
+        assert!(tool.contains("not delivered to the model"), "{tool}");
+    }
+}
+
+#[tokio::test]
+async fn responses_tool_output_image_and_file_reach_chat_upstream_in_stream_and_nonstream() {
+    let upstream = MockProvider::start(vec![
+        MockReply::json(StatusCode::OK, chat_completion("", "I see TITLE")),
+        MockReply::sse(chat_stream("", "I see TITLE", true)),
+    ])
+    .await;
+    let config = test_config(
+        vec![test_backend_protocol(
+            "chat-only",
+            "chat-key",
+            &upstream,
+            Protocol::OpenAiChat,
+        )],
+        vec![("chat-only", vec![target("chat-only", "chat-key")])],
+    );
+    let gateway = Gateway::start_config(config, 0x1a6e_7002).await;
+    let client = reqwest::Client::new();
+    let image_url = format!("{DATA_IMAGE_URL_PREFIX}iVBORw0KGgo=");
+    let mut request = json!({
+        "model":LOGICAL_MODEL,
+        "input":[
+            {"type":"message","role":"user","content":"read the screenshot"},
+            {"type":"function_call","call_id":"call_view","name":"view_image","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call_view","output":[
+                {"type":"input_image","image_url":image_url}
+            ]},
+            {"type":"message","role":"user","content":[
+                {"type":"input_file","filename":"spec.pdf","file_data":"data:application/pdf;base64,JVBERi0xLjQ="}
+            ]}
+        ],
+        "tools":[{"type":"function","name":"view_image","parameters":{"type":"object"}}]
+    });
+
+    for stream in [false, true] {
+        request["stream"] = Value::Bool(stream);
+        let response = client
+            .post(gateway.url("/v1/responses"))
+            .json(&request)
+            .send()
+            .await
+            .expect("responses tool image response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = response.text().await.expect("responses tool image body");
+        assert!(text.contains("I see TITLE"), "stream={stream}: {text}");
+    }
+
+    let upstream_requests = upstream.request_bodies().await;
+    assert_eq!(upstream_requests.len(), 2);
+    for upstream in &upstream_requests {
+        assert!(!upstream.to_string().contains("JVBERi0"), "{upstream}");
+        let messages = upstream["messages"].as_array().expect("upstream messages");
+        assert_eq!(messages.len(), 4, "{upstream}");
+        assert_eq!(messages[1]["tool_calls"][0]["id"], "call_view");
+        assert_eq!(messages[2]["role"], "tool");
+        assert_eq!(messages[2]["tool_call_id"], "call_view");
+        assert!(
+            messages[2]["content"]
+                .as_str()
+                .is_some_and(|note| note.contains("next user message"))
+        );
+        assert_eq!(messages[3]["role"], "user");
+        let user = messages[3]["content"].as_array().expect("user parts");
+        assert_eq!(user.len(), 3, "{upstream}");
+        assert_eq!(
+            user[0],
+            json!({"type":"text","text":"Images from tool result call_view:"})
+        );
+        assert_eq!(
+            user[1],
+            json!({"type":"image_url","image_url":{"url":image_url}})
+        );
+        assert!(
+            user[2]["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("[PDF document \"spec.pdf\" omitted:"))
+        );
+    }
+}
+
+#[tokio::test]
 async fn large_multimodal_body_obeys_limit_and_records_ingress_413() {
     let oversized_request = oversized_multimodal_chat_request_body();
     let request_len = oversized_request.len() as u64;

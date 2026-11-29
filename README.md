@@ -210,7 +210,14 @@ OpenAI-compatible Chat format without removing the image. Chat tool messages
 carry text only, so images inside an Anthropic `tool_result` (for example a
 Claude Code `Read` of a screenshot) move to the user message that follows that
 turn's tool messages, labelled with their `tool_use_id` and kept in order; an
-image-only tool message keeps a short pointer to that user message.
+image-only tool message keeps a short pointer to that user message. Responses
+`function_call_output` images follow the same rule.
+
+Chat routes cannot carry PDF or file inputs. Anthropic `document` blocks and
+Responses `input_file` parts, in user input or tool results, are replaced in
+place by a short model-facing notice that the file was not delivered and must be
+provided as images or text; the file data is not forwarded. Native Anthropic or
+Responses upstreams receive these inputs unchanged.
 
 DeepSeek supports JPEG, PNG, GIF, and WebP inputs through base64 data URLs,
 public URLs, or Files API IDs. Images are converted to input tokens and are

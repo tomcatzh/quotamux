@@ -3,7 +3,10 @@ use uuid::Uuid;
 
 use crate::{sse::SseEvent, types::Usage};
 
-use super::{ValidationError, chat, set_model, validate_model};
+use super::{
+    PlaceholderText, TOOL_RESULT_IMAGE_NOTE, ValidationError, chat, set_model,
+    tool_result_image_label, unsupported_document_placeholder, validate_model,
+};
 
 // Anthropic Messages requires max_tokens, while Chat Completions permits it to
 // be omitted. Cross-protocol routing therefore needs one explicit transport
@@ -223,7 +226,7 @@ fn translate_message(message: &Value, messages: &mut Vec<Value>) {
     };
     let mut current = Map::new();
     current.insert("role".into(), Value::String(role.into()));
-    let mut text = String::new();
+    let mut text = PlaceholderText::default();
     let mut chat_content = Vec::new();
     let mut has_image = false;
     let mut reasoning = String::new();
@@ -234,8 +237,13 @@ fn translate_message(message: &Value, messages: &mut Vec<Value>) {
         match block.get("type").and_then(Value::as_str) {
             Some("text") => {
                 let block_text = block.get("text").and_then(Value::as_str).unwrap_or("");
-                text.push_str(block_text);
+                text.push_text(block_text);
                 chat_content.push(json!({"type":"text","text":block_text}));
+            }
+            Some("document") => {
+                let placeholder = document_placeholder(block);
+                text.push_placeholder(&placeholder);
+                chat_content.push(json!({"type":"text","text":placeholder}));
             }
             Some("image") => {
                 if let Some(image) = anthropic_image_to_chat(block) {
@@ -270,7 +278,7 @@ fn translate_message(message: &Value, messages: &mut Vec<Value>) {
     if has_image {
         current.insert("content".into(), Value::Array(chat_content));
     } else if has_text {
-        current.insert("content".into(), Value::String(text));
+        current.insert("content".into(), Value::String(text.into_string()));
     } else {
         current.insert("content".into(), Value::Null);
     }
@@ -289,9 +297,6 @@ fn translate_message(message: &Value, messages: &mut Vec<Value>) {
     }
 }
 
-const TOOL_RESULT_IMAGE_NOTE: &str =
-    "The image content of this tool result is attached in the next user message.";
-
 fn translate_tool_result(block: &Value, tool_images: &mut Vec<Value>) -> Value {
     let tool_use_id = block
         .get("tool_use_id")
@@ -305,19 +310,46 @@ fn translate_tool_result(block: &Value, tool_images: &mut Vec<Value>) -> Value {
         .filter(|part| part.get("type").and_then(Value::as_str) == Some("image"))
         .filter_map(anthropic_image_to_chat)
         .collect::<Vec<_>>();
-    let mut text = blocks_text(content);
+    let mut text = tool_result_text(content);
     if !images.is_empty() {
-        let label = match &tool_use_id {
-            Value::String(id) => id.clone(),
-            other => other.to_string(),
-        };
-        tool_images.push(json!({"type":"text","text":format!("Images from tool result {label}:")}));
+        tool_images.push(tool_result_image_label(&tool_use_id));
         tool_images.extend(images);
         if text.is_empty() {
             text = TOOL_RESULT_IMAGE_NOTE.into();
         }
     }
     json!({"role":"tool","tool_call_id":tool_use_id,"content":text})
+}
+
+fn tool_result_text(content: &Value) -> String {
+    let Value::Array(blocks) = content else {
+        return blocks_text(content);
+    };
+    let mut text = PlaceholderText::default();
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => text.push_text(block.get("text").and_then(Value::as_str).unwrap_or("")),
+            Some("document") => text.push_placeholder(&document_placeholder(block)),
+            _ => {}
+        }
+    }
+    text.into_string()
+}
+
+fn document_placeholder(block: &Value) -> String {
+    let source = block.get("source");
+    let source_type = source
+        .and_then(|source| source.get("type"))
+        .and_then(Value::as_str);
+    let media_type = source
+        .and_then(|source| source.get("media_type"))
+        .and_then(Value::as_str);
+    let kind = match (source_type, media_type) {
+        (_, Some("application/pdf")) | (Some("url"), _) => "PDF document",
+        (Some("text"), _) => "Plain-text document",
+        _ => "Document",
+    };
+    unsupported_document_placeholder(kind, block.get("title").and_then(Value::as_str))
 }
 
 fn anthropic_image_to_chat(block: &Value) -> Option<Value> {
@@ -918,6 +950,54 @@ mod tests {
                 {"type":"text","text":"describe them"}
             ])
         );
+    }
+
+    #[test]
+    fn replaces_documents_on_chat_routes_with_placeholders_in_place() {
+        let user_pdf = json!({"type":"document","title":"Q3 report","source":{
+            "type":"base64","media_type":"application/pdf","data":"JVBERi0xLjQ="
+        }});
+        let tool_pdf = json!({"type":"document","source":{
+            "type":"base64","media_type":"application/pdf","data":"JVBERi0yLjA="
+        }});
+        let body = json!({
+            "model":LOGICAL_MODEL,
+            "max_tokens":128,
+            "messages":[
+                {"role":"user","content":[
+                    {"type":"text","text":"Summarize:"},
+                    user_pdf.clone(),
+                    {"type":"text","text":"Thanks."}
+                ]},
+                {"role":"assistant","content":[
+                    {"type":"tool_use","id":"t1","name":"read","input":{"path":"b.pdf"}}
+                ]},
+                {"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"t1","content":[
+                        {"type":"text","text":"page count: 3"},
+                        tool_pdf
+                    ]}
+                ]}
+            ]
+        });
+        let chat = prepare_for_chat(body.clone(), "provider-model").unwrap();
+        assert!(!chat.to_string().contains("JVBERi0"));
+        let messages = chat["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        let user = messages[0]["content"].as_str().unwrap();
+        let placeholder = user
+            .find("[PDF document \"Q3 report\" omitted:")
+            .expect("user document placeholder");
+        assert!(user.find("Summarize:").unwrap() < placeholder);
+        assert!(placeholder < user.find("Thanks.").unwrap());
+        assert!(user.contains("not delivered to the model"));
+        assert_eq!(messages[2]["role"], "tool");
+        let tool = messages[2]["content"].as_str().unwrap();
+        assert!(tool.starts_with("page count: 3"));
+        assert!(tool.contains("[PDF document omitted:"));
+
+        let direct = prepare_direct(body, "provider-model").unwrap();
+        assert_eq!(direct["messages"][0]["content"][1], user_pdf);
     }
 
     #[test]
