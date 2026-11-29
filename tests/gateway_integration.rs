@@ -1004,6 +1004,79 @@ async fn claude_tool_history_without_thinking_reaches_upstream_without_fallback(
 }
 
 #[tokio::test]
+async fn claude_tool_result_image_reaches_chat_upstream_in_stream_and_nonstream() {
+    let upstream = MockProvider::start(vec![
+        MockReply::json(StatusCode::OK, chat_completion("", "I see TITLE")),
+        MockReply::sse(chat_stream("", "I see TITLE", true)),
+    ])
+    .await;
+    let config = test_config(
+        vec![test_backend_protocol(
+            "chat-only",
+            "chat-key",
+            &upstream,
+            Protocol::OpenAiChat,
+        )],
+        vec![("chat-only", vec![target("chat-only", "chat-key")])],
+    );
+    let gateway = Gateway::start_config(config, 0x1a6e_7001).await;
+    let client = reqwest::Client::new();
+    let image_data = "iVBORw0KGgo=";
+    let mut request = json!({
+        "model":LOGICAL_MODEL,
+        "max_tokens":256,
+        "messages":[
+            {"role":"user","content":"read the screenshot"},
+            {"role":"assistant","content":[{
+                "type":"tool_use","id":"toolu_read","name":"Read","input":{"file_path":"/tmp/shot.png"}
+            }]},
+            {"role":"user","content":[{
+                "type":"tool_result","tool_use_id":"toolu_read","content":[{
+                    "type":"image","source":{"type":"base64","media_type":"image/png","data":image_data}
+                }]
+            }]}
+        ],
+        "tools":[{"name":"Read","input_schema":{"type":"object"}}]
+    });
+
+    for stream in [false, true] {
+        request["stream"] = Value::Bool(stream);
+        let response = client
+            .post(gateway.url("/v1/messages"))
+            .json(&request)
+            .send()
+            .await
+            .expect("tool result image response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = response.text().await.expect("tool result image body");
+        assert!(text.contains("I see TITLE"), "stream={stream}: {text}");
+    }
+
+    let upstream_requests = upstream.request_bodies().await;
+    assert_eq!(upstream_requests.len(), 2);
+    for upstream in &upstream_requests {
+        let messages = upstream["messages"].as_array().expect("upstream messages");
+        assert_eq!(messages.len(), 4, "{upstream}");
+        assert_eq!(messages[1]["tool_calls"][0]["id"], "toolu_read");
+        assert_eq!(messages[2]["role"], "tool");
+        assert_eq!(messages[2]["tool_call_id"], "toolu_read");
+        assert!(
+            messages[2]["content"]
+                .as_str()
+                .is_some_and(|note| note.contains("next user message"))
+        );
+        assert_eq!(messages[3]["role"], "user");
+        assert_eq!(
+            messages[3]["content"],
+            json!([
+                {"type":"text","text":"Images from tool result toolu_read:"},
+                {"type":"image_url","image_url":{"url":format!("{DATA_IMAGE_URL_PREFIX}{image_data}")}}
+            ])
+        );
+    }
+}
+
+#[tokio::test]
 async fn large_multimodal_body_obeys_limit_and_records_ingress_413() {
     let oversized_request = oversized_multimodal_chat_request_body();
     let request_len = oversized_request.len() as u64;

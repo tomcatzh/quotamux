@@ -206,7 +206,11 @@ Use the exact public and upstream model ID
 first and DeepSeek Official second, just like V4 Flash. Image inputs work over
 Chat Completions, Responses, and Anthropic Messages. When the Go target is
 selected, QuotaMux converts Anthropic and Responses user-image blocks to the
-OpenAI-compatible Chat format without removing the image.
+OpenAI-compatible Chat format without removing the image. Chat tool messages
+carry text only, so images inside an Anthropic `tool_result` (for example a
+Claude Code `Read` of a screenshot) move to the user message that follows that
+turn's tool messages, labelled with their `tool_use_id` and kept in order; an
+image-only tool message keeps a short pointer to that user message.
 
 DeepSeek supports JPEG, PNG, GIF, and WebP inputs through base64 data URLs,
 public URLs, or Files API IDs. Images are converted to input tokens and are

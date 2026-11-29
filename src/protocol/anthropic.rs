@@ -229,6 +229,7 @@ fn translate_message(message: &Value, messages: &mut Vec<Value>) {
     let mut reasoning = String::new();
     let mut calls = Vec::new();
     let mut tool_results = Vec::new();
+    let mut tool_images = Vec::new();
     for block in blocks {
         match block.get("type").and_then(Value::as_str) {
             Some("text") => {
@@ -248,11 +249,19 @@ fn translate_message(message: &Value, messages: &mut Vec<Value>) {
                 "type":"function",
                 "function":{"name":block.get("name").cloned().unwrap_or(Value::String(String::new())),"arguments":block.get("input").cloned().unwrap_or_else(|| json!({})).to_string()}
             })),
-            Some("tool_result") => tool_results.push(json!({
-                "role":"tool","tool_call_id":block.get("tool_use_id").cloned().unwrap_or(Value::String(String::new())),"content":blocks_text(block.get("content").unwrap_or(&Value::Null))
-            })),
+            Some("tool_result") => {
+                tool_results.push(translate_tool_result(block, &mut tool_images));
+            }
             Some(_) | None => {}
         }
+    }
+    // Chat tool messages carry text only. Images returned by tool results go
+    // into the user message that follows every tool message of this turn, so
+    // each tool call stays directly answered and the images stay in order.
+    let separate_tool_images = role != "user" && !tool_images.is_empty();
+    if !separate_tool_images && !tool_images.is_empty() {
+        chat_content.splice(0..0, tool_images.drain(..));
+        has_image = true;
     }
     let has_text = !text.is_empty();
     let has_content = has_text || has_image;
@@ -272,9 +281,43 @@ fn translate_message(message: &Value, messages: &mut Vec<Value>) {
         current.insert("tool_calls".into(), Value::Array(calls));
     }
     messages.extend(tool_results);
+    if separate_tool_images {
+        messages.push(json!({"role":"user","content":tool_images}));
+    }
     if has_content || has_reasoning || has_calls {
         messages.push(Value::Object(current));
     }
+}
+
+const TOOL_RESULT_IMAGE_NOTE: &str =
+    "The image content of this tool result is attached in the next user message.";
+
+fn translate_tool_result(block: &Value, tool_images: &mut Vec<Value>) -> Value {
+    let tool_use_id = block
+        .get("tool_use_id")
+        .cloned()
+        .unwrap_or(Value::String(String::new()));
+    let content = block.get("content").unwrap_or(&Value::Null);
+    let images = content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|part| part.get("type").and_then(Value::as_str) == Some("image"))
+        .filter_map(anthropic_image_to_chat)
+        .collect::<Vec<_>>();
+    let mut text = blocks_text(content);
+    if !images.is_empty() {
+        let label = match &tool_use_id {
+            Value::String(id) => id.clone(),
+            other => other.to_string(),
+        };
+        tool_images.push(json!({"type":"text","text":format!("Images from tool result {label}:")}));
+        tool_images.extend(images);
+        if text.is_empty() {
+            text = TOOL_RESULT_IMAGE_NOTE.into();
+        }
+    }
+    json!({"role":"tool","tool_call_id":tool_use_id,"content":text})
 }
 
 fn anthropic_image_to_chat(block: &Value) -> Option<Value> {
@@ -820,6 +863,60 @@ mod tests {
         assert_eq!(
             content[3],
             json!({"type":"file","file_id":"file-api-image"})
+        );
+    }
+
+    #[test]
+    fn moves_tool_result_images_to_the_user_message_after_the_tool_messages() {
+        let body = json!({
+            "model":LOGICAL_MODEL,
+            "max_tokens":128,
+            "messages":[
+                {"role":"assistant","content":[
+                    {"type":"tool_use","id":"t1","name":"read","input":{"path":"a.png"}},
+                    {"type":"tool_use","id":"t2","name":"read","input":{"path":"b.png"}}
+                ]},
+                {"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"t1","content":[
+                        {"type":"text","text":"a.png"},
+                        {"type":"image","source":{
+                            "type":"base64","media_type":"image/png","data":"QQ=="
+                        }}
+                    ]},
+                    {"type":"tool_result","tool_use_id":"t2","content":[
+                        {"type":"image","source":{
+                            "type":"base64","media_type":"image/png","data":"Qg=="
+                        }},
+                        {"type":"image","source":{
+                            "type":"url","url":"https://example.com/c.webp"
+                        }}
+                    ]},
+                    {"type":"text","text":"describe them"}
+                ]}
+            ]
+        });
+        let chat = prepare_for_chat(body, "provider-model").unwrap();
+        let messages = chat["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0]["tool_calls"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            messages[1],
+            json!({"role":"tool","tool_call_id":"t1","content":"a.png"})
+        );
+        assert_eq!(messages[2]["role"], "tool");
+        assert_eq!(messages[2]["tool_call_id"], "t2");
+        assert_eq!(messages[2]["content"], TOOL_RESULT_IMAGE_NOTE);
+        assert_eq!(messages[3]["role"], "user");
+        assert_eq!(
+            messages[3]["content"],
+            json!([
+                {"type":"text","text":"Images from tool result t1:"},
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,QQ=="}},
+                {"type":"text","text":"Images from tool result t2:"},
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,Qg=="}},
+                {"type":"image_url","image_url":{"url":"https://example.com/c.webp"}},
+                {"type":"text","text":"describe them"}
+            ])
         );
     }
 
